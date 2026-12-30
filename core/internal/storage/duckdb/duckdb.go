@@ -4,9 +4,13 @@ package duckdb
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"time"
 
 	_ "github.com/marcboeker/go-duckdb/v2"
 
@@ -16,6 +20,77 @@ import (
 // Store is a DuckDB-backed event store.
 type Store struct {
 	db *sql.DB
+}
+
+// abortedTx is DuckDB's complaint that the connection is sitting inside a
+// transaction it has invalidated.
+const abortedTx = "Current transaction is aborted"
+
+// recoverTimeout caps the ROLLBACK that clears such a transaction. The request
+// that tripped over it is already failing; the repair must not hang behind it.
+const recoverTimeout = 5 * time.Second
+
+// isAbortedTx reports whether err means the connection is stuck in an
+// invalidated transaction.
+//
+// Matched on the message because the driver gives no typed error for it. The
+// alternative -- treating every error this way -- would retry failures that
+// have nothing to do with a transaction.
+func isAbortedTx(err error) bool {
+	return err != nil && strings.Contains(err.Error(), abortedTx)
+}
+
+// clearAbortedTx returns the connection to a usable state.
+//
+// DuckDB answers every statement on an invalidated transaction with the same
+// error until a ROLLBACK clears it, and there is exactly one connection in the
+// pool. So one invalidated transaction is not one failed request: it is every
+// query the service will run afterwards -- ingestion and every client's
+// dashboard alike -- until somebody restarts the process. That is an outage
+// the service can end by itself, and this is how.
+func (s *Store) clearAbortedTx(ctx context.Context) error {
+	// Deliberately not the caller's context. This is usually reached because a
+	// request failed, and a cancelled context would leave the rollback
+	// undone -- which is the whole problem.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoverTimeout)
+	defer cancel()
+
+	if _, err := s.db.ExecContext(ctx, `ROLLBACK`); err == nil {
+		return nil
+	}
+
+	// The rollback itself failed, so the connection cannot be salvaged.
+	// Returning driver.ErrBadConn from Raw is what makes database/sql throw it
+	// away instead of handing it to the next request; the pool then opens a
+	// fresh one.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := conn.Raw(func(any) error { return driver.ErrBadConn }); err != nil &&
+		!errors.Is(err, driver.ErrBadConn) {
+		return err
+	}
+	return nil
+}
+
+// do runs one store operation, recovering once from an aborted transaction.
+//
+// The whole operation is retried rather than resumed: op is a self-contained
+// query, so re-running it after the connection is clean gives the caller the
+// answer it asked for instead of an error it can do nothing about.
+func (s *Store) do(ctx context.Context, op func() error) error {
+	err := op()
+	if !isAbortedTx(err) {
+		return err
+	}
+	if clearErr := s.clearAbortedTx(ctx); clearErr != nil {
+		// Report the failure the caller actually hit, not the repair's.
+		return err
+	}
+	return op()
 }
 
 // Open opens (or creates) the DuckDB database at path and ensures the event
@@ -85,10 +160,12 @@ CREATE TABLE IF NOT EXISTS events (
 	event_name   VARCHAR,
 	props        JSON
 );`
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
-		return fmt.Errorf("duckdb: migrate: %w", err)
-	}
-	return nil
+	return s.do(ctx, func() error {
+		if _, err := s.db.ExecContext(ctx, schema); err != nil {
+			return fmt.Errorf("duckdb: migrate: %w", err)
+		}
+		return nil
+	})
 }
 
 // Insert appends events to the store.
@@ -96,12 +173,29 @@ func (s *Store) Insert(ctx context.Context, events ...storage.Event) error {
 	if len(events) == 0 {
 		return nil
 	}
+	return s.do(ctx, func() error { return s.insert(ctx, events) })
+}
 
+func (s *Store) insert(ctx context.Context, events []storage.Event) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("duckdb: begin: %w", err)
 	}
-	defer tx.Rollback()
+
+	// Rolled back explicitly rather than by a bare defer, because a rollback
+	// that fails is what strands the connection inside the transaction it was
+	// meant to end -- and a discarded error is one nobody can act on.
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			// The connection is still in the transaction. Clear it here, or
+			// every later request inherits it.
+			_ = s.clearAbortedTx(ctx)
+		}
+	}()
 
 	const q = `INSERT INTO events (
 		site_id, ts, type, path, referrer,
@@ -132,6 +226,7 @@ func (s *Store) Insert(ctx context.Context, events ...storage.Event) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("duckdb: commit: %w", err)
 	}
+	committed = true
 	return nil
 }
 

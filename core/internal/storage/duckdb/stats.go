@@ -102,8 +102,11 @@ SELECT
 	(SELECT COALESCE(avg(seconds), 0) FROM visits)`, sessionGapMinutes())
 
 	var out storage.Summary
-	err := s.db.QueryRowContext(ctx, query, q.SiteID, q.From, q.To).
-		Scan(&out.Pageviews, &out.Visitors, &out.Sessions, &out.BounceRate, &out.AvgDuration)
+	err := s.do(ctx, func() error {
+		out = storage.Summary{}
+		return s.db.QueryRowContext(ctx, query, q.SiteID, q.From, q.To).
+			Scan(&out.Pageviews, &out.Visitors, &out.Sessions, &out.BounceRate, &out.AvgDuration)
+	})
 	if err != nil {
 		return storage.Summary{}, fmt.Errorf("duckdb: summary: %w", err)
 	}
@@ -134,22 +137,30 @@ WHERE site_id = ? AND ts >= ? AND ts < ?
 GROUP BY bucket
 ORDER BY bucket`, g)
 
-	rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To)
-	if err != nil {
-		return nil, fmt.Errorf("duckdb: timeseries: %w", err)
-	}
-	defer rows.Close()
-
 	found := map[time.Time]storage.Bucket{}
-	for rows.Next() {
-		var b storage.Bucket
-		if err := rows.Scan(&b.TS, &b.Pageviews, &b.Visitors); err != nil {
-			return nil, fmt.Errorf("duckdb: scan bucket: %w", err)
+	err := s.do(ctx, func() error {
+		clear(found)
+
+		rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To)
+		if err != nil {
+			return fmt.Errorf("duckdb: timeseries: %w", err)
 		}
-		found[b.TS.UTC()] = b
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("duckdb: timeseries rows: %w", err)
+		defer rows.Close()
+
+		for rows.Next() {
+			var b storage.Bucket
+			if err := rows.Scan(&b.TS, &b.Pageviews, &b.Visitors); err != nil {
+				return fmt.Errorf("duckdb: scan bucket: %w", err)
+			}
+			found[b.TS.UTC()] = b
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("duckdb: timeseries rows: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return fillBuckets(q.From, q.To, g, found), nil
@@ -252,13 +263,21 @@ LIMIT ?`, string(d), filters, orderFor(d))
 
 	args = append(args, limitOf(q))
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("duckdb: breakdown %s: %w", d, err)
-	}
-	defer rows.Close()
+	var out []storage.Count
+	err := s.do(ctx, func() error {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("duckdb: breakdown %s: %w", d, err)
+		}
+		defer rows.Close()
 
-	return scanCounts(rows)
+		out, err = scanCounts(rows)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // orderFor returns the ORDER BY for a breakdown, busiest first.
@@ -315,13 +334,21 @@ GROUP BY label
 ORDER BY pageviews DESC, label ASC
 LIMIT ?`, sessionGapMinutes(), direction)
 
-	rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, limitOf(q))
-	if err != nil {
-		return nil, fmt.Errorf("duckdb: edge pages: %w", err)
-	}
-	defer rows.Close()
+	var out []storage.Count
+	err := s.do(ctx, func() error {
+		rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, limitOf(q))
+		if err != nil {
+			return fmt.Errorf("duckdb: edge pages: %w", err)
+		}
+		defer rows.Close()
 
-	return scanCounts(rows)
+		out, err = scanCounts(rows)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Events returns custom event counts.
@@ -341,21 +368,29 @@ GROUP BY event_name
 ORDER BY count DESC, event_name ASC
 LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, limitOf(q))
-	if err != nil {
-		return nil, fmt.Errorf("duckdb: events: %w", err)
-	}
-	defer rows.Close()
-
 	out := []storage.EventStat{}
-	for rows.Next() {
-		var e storage.EventStat
-		if err := rows.Scan(&e.Name, &e.Count, &e.Visitors); err != nil {
-			return nil, fmt.Errorf("duckdb: scan event: %w", err)
+	err := s.do(ctx, func() error {
+		out = []storage.EventStat{}
+
+		rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, limitOf(q))
+		if err != nil {
+			return fmt.Errorf("duckdb: events: %w", err)
 		}
-		out = append(out, e)
+		defer rows.Close()
+
+		for rows.Next() {
+			var e storage.EventStat
+			if err := rows.Scan(&e.Name, &e.Count, &e.Visitors); err != nil {
+				return fmt.Errorf("duckdb: scan event: %w", err)
+			}
+			out = append(out, e)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // EventProps returns the property breakdown for one custom event.
@@ -385,23 +420,31 @@ GROUP BY key, value
 ORDER BY count DESC, key ASC, value ASC
 LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, name, limitOf(q))
-	if err != nil {
-		return nil, fmt.Errorf("duckdb: event props: %w", err)
-	}
-	defer rows.Close()
-
 	out := []storage.PropStat{}
-	for rows.Next() {
-		var p storage.PropStat
-		var value sql.NullString
-		if err := rows.Scan(&p.Key, &value, &p.Count); err != nil {
-			return nil, fmt.Errorf("duckdb: scan prop: %w", err)
+	err := s.do(ctx, func() error {
+		out = []storage.PropStat{}
+
+		rows, err := s.db.QueryContext(ctx, query, q.SiteID, q.From, q.To, name, limitOf(q))
+		if err != nil {
+			return fmt.Errorf("duckdb: event props: %w", err)
 		}
-		p.Value = value.String
-		out = append(out, p)
+		defer rows.Close()
+
+		for rows.Next() {
+			var p storage.PropStat
+			var value sql.NullString
+			if err := rows.Scan(&p.Key, &value, &p.Count); err != nil {
+				return fmt.Errorf("duckdb: scan prop: %w", err)
+			}
+			p.Value = value.String
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // DeleteSite removes every event for a site.
@@ -410,10 +453,12 @@ func (s *Store) DeleteSite(ctx context.Context, siteID string) error {
 		return fmt.Errorf("duckdb: site id is required")
 	}
 
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE site_id = ?`, siteID); err != nil {
-		return fmt.Errorf("duckdb: delete site events: %w", err)
-	}
-	return nil
+	return s.do(ctx, func() error {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE site_id = ?`, siteID); err != nil {
+			return fmt.Errorf("duckdb: delete site events: %w", err)
+		}
+		return nil
+	})
 }
 
 // Realtime returns visitors active within the last storage.RealtimeWindow.
@@ -430,7 +475,11 @@ WHERE site_id = ? AND ts >= ?`
 	since := time.Now().UTC().Add(-storage.RealtimeWindow)
 
 	var n int64
-	if err := s.db.QueryRowContext(ctx, query, siteID, since).Scan(&n); err != nil {
+	err := s.do(ctx, func() error {
+		n = 0
+		return s.db.QueryRowContext(ctx, query, siteID, since).Scan(&n)
+	})
+	if err != nil {
 		return 0, fmt.Errorf("duckdb: realtime: %w", err)
 	}
 	return n, nil
