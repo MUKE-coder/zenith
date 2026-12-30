@@ -4,6 +4,7 @@ package report
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/zenith/core/internal/storage"
@@ -164,11 +165,15 @@ func BuildWindow(ctx context.Context, events storage.EventStore, site storage.Si
 	span := w.span
 
 	query := storage.Query{
-		SiteID:          site.ID,
-		From:            span.start,
-		To:              span.end,
-		Limit:           Rows,
-		ExcludeReferrer: site.Domain,
+		SiteID: site.ID,
+		From:   span.start,
+		To:     span.end,
+		Limit:  Rows,
+		// Stored referrers have had "www." stripped, so the domain must be
+		// stripped to match. Without this a site hosted at www.example.com
+		// never excludes itself, and its own internal navigation leads the
+		// referrer table in every email its owner receives.
+		ExcludeReferrer: strings.TrimPrefix(site.Domain, "www."),
 	}
 
 	summary, err := events.Summary(ctx, query)
