@@ -8,12 +8,23 @@ import {
   ratio,
 } from '../lib/format'
 import type { Summary, SummaryMetric } from '../lib/types'
-import { Skeleton } from './Panel'
+import { ErrorState, Skeleton } from './Panel'
 import styles from './SummaryCards.module.css'
 
 type Props = {
   summary: Summary | undefined
   loading: boolean
+
+  /**
+   * Why the numbers are missing, when they are.
+   *
+   * Without this the cards fall back to their loading state and stay there:
+   * six skeletons pulsing forever over a request that already failed, with
+   * nothing to click and nothing said. Every other panel on the page admits
+   * the failure and offers a retry, and these are the first thing read.
+   */
+  error?: string
+  onRetry?: () => void
 }
 
 type Metric = {
@@ -40,7 +51,15 @@ const METRICS: Metric[] = [
 ]
 
 /** The headline numbers for the period. */
-export function SummaryCards({ summary, loading }: Props) {
+export function SummaryCards({ summary, loading, error, onRetry }: Props) {
+  if (error) {
+    return (
+      <div className={styles.errorCard}>
+        <ErrorState message={error} onRetry={onRetry} />
+      </div>
+    )
+  }
+
   return (
     <div className={styles.grid}>
       {METRICS.map((metric) => (

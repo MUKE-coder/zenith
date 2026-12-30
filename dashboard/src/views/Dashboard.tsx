@@ -89,7 +89,12 @@ export function Dashboard({ siteId, ready, range, onUnauthorized }: Props) {
 
   return (
     <>
-      <SummaryCards summary={summary.data} loading={summary.loading} />
+      <SummaryCards
+        summary={summary.data}
+        loading={summary.loading}
+        error={summary.error}
+        onRetry={summary.reload}
+      />
 
       <Panel
         title="Traffic"
