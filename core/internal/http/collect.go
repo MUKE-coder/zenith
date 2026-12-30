@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zenith/core/internal/storage"
 	"github.com/zenith/core/internal/useragent"
@@ -293,9 +294,21 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// truncate caps s at max bytes without splitting a character.
+//
+// Cutting on a byte boundary can leave half a multi-byte character at the end,
+// and DuckDB refuses to bind a VARCHAR that is not valid UTF-8 -- so a long
+// enough path with an accent or an emoji in the wrong place would not be
+// trimmed, it would be dropped: the insert fails and the pageview is lost.
+// Backing up to the last whole character keeps the guard a guard.
 func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max]
+
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
