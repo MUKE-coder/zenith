@@ -559,8 +559,17 @@ func wantsCompare(r *http.Request) bool {
 // parseRange resolves ?from and ?to.
 func parseRange(r *http.Request) (from, to time.Time, err error) {
 	query := r.URL.Query()
-	rawFrom := strings.TrimSpace(query.Get("from"))
-	rawTo := strings.TrimSpace(query.Get("to"))
+	return resolveRange(query.Get("from"), query.Get("to"))
+}
+
+// resolveRange turns a from/to pair into a half-open range.
+//
+// Separate from parseRange because the MCP tools ask the same question without
+// an http.Request to ask it with, and a second copy of this is a second place
+// for "a bare `to` date covers that whole day" to be got wrong.
+func resolveRange(rawFrom, rawTo string) (from, to time.Time, err error) {
+	rawFrom = strings.TrimSpace(rawFrom)
+	rawTo = strings.TrimSpace(rawTo)
 
 	now := time.Now().UTC()
 

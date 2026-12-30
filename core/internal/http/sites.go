@@ -1,7 +1,9 @@
 package http
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,44 +101,71 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	site, err := s.createSite(r.Context(), req)
+	switch {
+	case errors.As(err, new(invalidInput)):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, storage.ErrConflict):
+		// Two 256-bit keys colliding is not a thing that happens; this is
+		// here so the impossible case cannot be mistaken for a 500.
+		writeError(w, http.StatusConflict, "That site already exists.")
+		return
+	case err != nil:
+		s.log.Error("sites: create", "err", err)
+		writeError(w, http.StatusInternalServerError, "Couldn't add that site. Try again.")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, toSiteJSON(site))
+}
+
+// invalidInput is a rejected value, with a message written for whoever sent it.
+//
+// It exists so the validation below can live in one place and still answer two
+// callers that report failure differently: an HTTP handler turns it into a 400,
+// an MCP tool into a message the model reads and corrects.
+type invalidInput struct{ msg string }
+
+func (e invalidInput) Error() string { return e.msg }
+
+func badInput(msg string) error { return invalidInput{msg: msg} }
+
+// createSite validates a new site, generates its keys, and stores it.
+//
+// Shared by the console's POST /api/sites and the MCP add_site tool. One copy
+// on purpose: this is where a site's two keys are generated, and two
+// implementations of that is one too many.
+func (s *Server) createSite(ctx context.Context, req createSiteRequest) (storage.Site, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || len(name) > maxSiteName {
-		writeError(w, http.StatusBadRequest, "Give the site a name, up to 100 characters.")
-		return
+		return storage.Site{}, badInput("Give the site a name, up to 100 characters.")
 	}
 
 	domain, err := normalizeDomain(req.Domain)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return storage.Site{}, badInput(err.Error())
 	}
 
 	ownerEmail := strings.TrimSpace(req.OwnerEmail)
 	if ownerEmail != "" && !strings.Contains(ownerEmail, "@") {
-		writeError(w, http.StatusBadRequest, "That doesn't look like an email address.")
-		return
+		return storage.Site{}, badInput("That doesn't look like an email address.")
 	}
 
 	siteID, err := id.New()
 	if err != nil {
-		s.log.Error("sites: generate id", "err", err)
-		writeError(w, http.StatusInternalServerError, "Something went wrong. Try again.")
-		return
+		return storage.Site{}, fmt.Errorf("generate id: %w", err)
 	}
 
 	// Two keys, generated together and never interchangeable: one public for
 	// the snippet, one secret for reading.
 	siteKey, err := id.NewSiteKey()
 	if err != nil {
-		s.log.Error("sites: generate site key", "err", err)
-		writeError(w, http.StatusInternalServerError, "Something went wrong. Try again.")
-		return
+		return storage.Site{}, fmt.Errorf("generate site key: %w", err)
 	}
 	apiKey, err := id.NewSiteKey()
 	if err != nil {
-		s.log.Error("sites: generate api key", "err", err)
-		writeError(w, http.StatusInternalServerError, "Something went wrong. Try again.")
-		return
+		return storage.Site{}, fmt.Errorf("generate api key: %w", err)
 	}
 
 	site := storage.Site{
@@ -145,20 +174,12 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 
-	if err := s.app.CreateSite(r.Context(), site); err != nil {
-		if errors.Is(err, storage.ErrConflict) {
-			// Two 256-bit keys colliding is not a thing that happens; this is
-			// here so the impossible case cannot be mistaken for a 500.
-			writeError(w, http.StatusConflict, "That site already exists.")
-			return
-		}
-		s.log.Error("sites: create", "err", err)
-		writeError(w, http.StatusInternalServerError, "Couldn't add that site. Try again.")
-		return
+	if err := s.app.CreateSite(ctx, site); err != nil {
+		return storage.Site{}, err
 	}
 
 	s.log.Info("site created", "site_id", site.ID, "domain", site.Domain)
-	writeJSON(w, http.StatusCreated, toSiteJSON(site))
+	return site, nil
 }
 
 type updateSiteRequest struct {
@@ -195,11 +216,34 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	site, err = s.updateSite(r.Context(), site, req)
+	switch {
+	case errors.As(err, new(invalidInput)):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, storage.ErrNotFound):
+		writeError(w, http.StatusNotFound, "No such site.")
+		return
+	case err != nil:
+		s.log.Error("sites: update", "err", err)
+		writeError(w, http.StatusInternalServerError, "Couldn't save that site. Try again.")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, toSiteJSON(site))
+}
+
+// updateSite applies a partial update to a site and stores it.
+//
+// Shared with the MCP update_site tool, so a field the console validates one
+// way cannot be accepted another way by an agent.
+func (s *Server) updateSite(
+	ctx context.Context, site storage.Site, req updateSiteRequest,
+) (storage.Site, error) {
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
 		if name == "" || len(name) > maxSiteName {
-			writeError(w, http.StatusBadRequest, "Give the site a name, up to 100 characters.")
-			return
+			return storage.Site{}, badInput("Give the site a name, up to 100 characters.")
 		}
 		site.Name = name
 	}
@@ -207,8 +251,7 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	if req.Domain != nil {
 		domain, err := normalizeDomain(*req.Domain)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return storage.Site{}, badInput(err.Error())
 		}
 		site.Domain = domain
 	}
@@ -217,8 +260,7 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		owner := strings.TrimSpace(*req.OwnerEmail)
 		// Empty is meaningful: it turns the monthly report off for this site.
 		if owner != "" && !strings.Contains(owner, "@") {
-			writeError(w, http.StatusBadRequest, "That doesn't look like an email address.")
-			return
+			return storage.Site{}, badInput("That doesn't look like an email address.")
 		}
 		site.OwnerEmail = owner
 	}
@@ -226,24 +268,17 @@ func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	if req.DashboardPath != nil {
 		path, err := normalizeDashboardPath(*req.DashboardPath)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return storage.Site{}, badInput(err.Error())
 		}
 		site.DashboardPath = path
 	}
 
-	if err := s.app.UpdateSite(r.Context(), site); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "No such site.")
-			return
-		}
-		s.log.Error("sites: update", "err", err)
-		writeError(w, http.StatusInternalServerError, "Couldn't save that site. Try again.")
-		return
+	if err := s.app.UpdateSite(ctx, site); err != nil {
+		return storage.Site{}, err
 	}
 
 	s.log.Info("site updated", "site_id", site.ID)
-	writeJSON(w, http.StatusOK, toSiteJSON(site))
+	return site, nil
 }
 
 // handleDeleteSite removes a site and all of its data.
