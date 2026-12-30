@@ -37,6 +37,9 @@ services:
       ZENITH_ADMIN_PASSWORD: ${ZENITH_ADMIN_PASSWORD:-}
       # Set to an empty value to turn country lookup off entirely.
       ZENITH_GEOIP_DB: ${ZENITH_GEOIP_DB-/data/country.mmdb}
+      # Optional: turns on the MCP endpoint at /mcp for AI agents. Unset means
+      # the endpoint is not served.
+      ZENITH_MCP_KEY: ${ZENITH_MCP_KEY:-}
     volumes:
       - zenith-data:/data
     depends_on:

@@ -272,6 +272,7 @@ Listens on `:8080` and writes to `./data` by default.
 | `ZENITH_ADMIN_PASSWORD`  | —                         | Its password, 6+ characters                   |
 | `ZENITH_GEOIP_DB`        | —                         | Country `.mmdb`; without it, country is unknown. See [Country data](#country-data-geoip) |
 | `ZENITH_DASHBOARD_DIR`   | `./dashboard`             | Built SPA; the Docker image sets this. Missing means API-only |
+| `ZENITH_MCP_KEY`         | —                         | Turns on the MCP endpoint at `/mcp`, 32+ chars. See [MCP server](#mcp-server-ai-agents) |
 | `ZENITH_RESEND_ENDPOINT` | Resend                    | Point email at a mock to verify a deploy       |
 | `ZENITH_ENV`             | `production`              | `development` relaxes the secret requirement  |
 
@@ -508,6 +509,88 @@ A send is safe to retry and impossible to duplicate: `report_history` has a `UNI
 period)` constraint, so a restart on the 1st can't mail a client twice. A failed month is retried
 on the next run and its reason (Resend's own words, like "domain is not verified") surfaces in
 Settings rather than being silently swallowed.
+
+---
+
+## MCP server (AI agents)
+
+Zenith speaks [MCP](https://modelcontextprotocol.io), so Claude Code, Claude Desktop, or any MCP
+client can add a client's site, fetch its keys, and read its analytics — without you opening the
+console.
+
+> "Add acme.com for Acme Corp, give me the env vars, then show me last week's traffic for
+> desishub.com."
+
+### Turn it on
+
+The endpoint is **off until you set a key**. There is no unauthenticated mode: its tools return
+every client's secret api key, so a deployment that configured nothing serves nothing.
+
+```bash
+# .env
+ZENITH_MCP_KEY=$(openssl rand -hex 32)   # at least 32 characters
+```
+
+Restart core. It says so on boot:
+
+```
+level=INFO msg="mcp endpoint enabled" path=/mcp
+```
+
+### Connect a client
+
+```bash
+claude mcp add --transport http zenith https://zenith.example.com/mcp \
+  --header "Authorization: Bearer $ZENITH_MCP_KEY"
+```
+
+Or in `.mcp.json` / `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "zenith": {
+      "type": "http",
+      "url": "https://zenith.example.com/mcp",
+      "headers": { "Authorization": "Bearer YOUR_ZENITH_MCP_KEY" }
+    }
+  }
+}
+```
+
+`X-Zenith-MCP-Key: <key>` works too, for clients that can't set `Authorization`.
+
+### The tools
+
+Every tool takes `site` as **either a site id or a domain**, so you can say "acme.com" without
+looking an id up first. Dates are UTC and default to the last 30 days.
+
+| Tool | What it does |
+|------|--------------|
+| `list_sites`             | Every tracked site: id, domain, public site key. No secrets. |
+| `get_site`               | One site's details. |
+| `get_site_credentials`   | **The keys**, plus the env block and the tracking snippet, ready to paste. |
+| `add_site`               | Add a site. Returns its new keys and the install steps. |
+| `update_site`            | Name, domain, owner email, dashboard path. |
+| `get_stats_summary`      | Visitors, pageviews, sessions, bounce rate, duration. `compare: true` adds the previous period and the change. |
+| `get_traffic_timeseries` | Traffic over time, bucketed by hour/day/week/month. |
+| `get_top_pages`          | Most-viewed, entry, and exit pages. |
+| `get_breakdown`          | Grouped by country, device, browser, os, referrer, path, or a `utm_*` field. |
+| `get_custom_events`      | Custom events, and one event's property breakdown. |
+| `get_realtime_visitors`  | Who's on the site right now — the quickest check that new tracking works. |
+
+**Nothing deletes.** There is no tool to remove a site or wipe its data; deleting stays in the
+console, behind a confirmation, where a mistake takes a person rather than a sentence. Breakdowns
+return 10 rows by default (`limit` goes to 500), and a request that would produce more than 400
+timeseries buckets is refused with a suggestion rather than truncated — a shortened series looks
+like a site that stopped getting traffic.
+
+### Treat the key like a password
+
+It grants what your console login grants: every site, every number, every secret api key. Serve
+it over HTTPS only, keep it out of anything committed, and rotate it by changing
+`ZENITH_MCP_KEY` and restarting. Credential reads are logged (`mcp: credentials read site_id=…`),
+so you can see when one happened.
 
 ---
 
