@@ -141,6 +141,14 @@ func TestSaltRotatesOncePerDay(t *testing.T) {
 	day := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
 	visitor.SetNow(h, func() time.Time { return day })
 
+	// The hasher was built against the real clock, so its salt belongs to
+	// whatever today is. This first hash settles it onto the test's day;
+	// counting from before it would score that move as a rotation and make
+	// the test pass only on the date it was written.
+	if _, err := h.Hash(site, ip, ua); err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+
 	start := h.Rotations()
 	for range 5 {
 		if _, err := h.Hash(site, ip, ua); err != nil {
