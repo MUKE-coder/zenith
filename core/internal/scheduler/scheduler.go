@@ -26,6 +26,11 @@ const MonthlySchedule = "0 9 1 * *"
 // other site's report behind it.
 const sendTimeout = 2 * time.Minute
 
+// recordTimeout caps writing the outcome to report history. Short, because it
+// is one local insert -- but its own, so a send that used up its deadline
+// still gets written down.
+const recordTimeout = 10 * time.Second
+
 // Reporter builds and sends monthly reports.
 type Reporter struct {
 	app    storage.AppStore
@@ -183,13 +188,23 @@ func (r *Reporter) sendOne(
 	site storage.Site,
 	period string,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
+	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 
-	err := r.deliver(ctx, sender, settings, site, period)
+	err := r.deliver(sendCtx, sender, settings, site, period)
 
 	// Recorded either way. A failure that leaves no trace is a failure nobody
 	// finds out about until a client asks where their report went.
+	//
+	// Deliberately not sendCtx: a send that times out leaves that context
+	// expired, so recording through it would fail precisely when there is a
+	// failure worth recording. Worse, a send that succeeded as its deadline
+	// ran out would go unrecorded too, and the next run -- seeing no history
+	// for the month -- would mail the client a second copy of the report this
+	// history exists to prevent.
+	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancelRecord()
+
 	outcome := storage.Report{
 		SiteID: site.ID,
 		Period: period,
@@ -203,7 +218,7 @@ func (r *Reporter) sendOne(
 
 	if reportID, idErr := id.New(); idErr == nil {
 		outcome.ID = reportID
-		if recErr := r.app.RecordReport(ctx, outcome); recErr != nil {
+		if recErr := r.app.RecordReport(recordCtx, outcome); recErr != nil {
 			r.log.Error("monthly reports: record", "err", recErr, "site_id", site.ID)
 		}
 	}
