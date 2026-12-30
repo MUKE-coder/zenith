@@ -200,6 +200,14 @@ func run(log *slog.Logger) error {
 	}
 	defer reports.Stop()
 
+	// The MCP endpoint, for an AI agent managing sites and reading analytics
+	// on the developer's behalf. Off unless a key is set, and said out loud
+	// either way: an endpoint that hands out every client's secret api key is
+	// not something anyone should discover is running.
+	if cfg.MCPKey != "" {
+		log.Info("mcp endpoint enabled", "path", zhttp.MCPPath)
+	}
+
 	srv := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: zhttp.New(zhttp.Deps{
@@ -210,6 +218,7 @@ func run(log *slog.Logger) error {
 			Geo:          countries,
 			Log:          log,
 			Reporter:     reporter,
+			MCPKey:       cfg.MCPKey,
 			DashboardDir: cfg.DashboardDir,
 		}).Routes(),
 		ReadHeaderTimeout: 10 * time.Second,

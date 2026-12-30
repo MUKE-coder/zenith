@@ -25,6 +25,7 @@ import (
 
 const (
 	testSecret   = "a-test-signing-secret-long-enough-to-pass"
+	testMCPKey   = "a-test-mcp-key-long-enough-to-be-accepted"
 	adminEmail   = "dev@example.com"
 	adminPass    = "correct horse battery staple"
 	contentJSON  = "application/json"
@@ -90,6 +91,7 @@ func newHarness(t *testing.T) *harness {
 		Visitors: visitors,
 		Log:      log,
 		Reporter: reporter,
+		MCPKey:   testMCPKey,
 	}).Routes())
 
 	t.Cleanup(func() {

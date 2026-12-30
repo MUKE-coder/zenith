@@ -161,3 +161,53 @@ func TestInvalidTokenTTLIsRejected(t *testing.T) {
 		}
 	}
 }
+
+// The MCP endpoint is off unless a key says otherwise. Most deployments want
+// no such endpoint, and defaulting it on would be a surprise with a secret
+// attached.
+func TestMCPIsOffByDefault(t *testing.T) {
+	t.Setenv("ZENITH_JWT_SECRET", validSecret)
+	t.Setenv("ZENITH_MCP_KEY", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.MCPKey != "" {
+		t.Errorf("MCPKey = %q with none configured", cfg.MCPKey)
+	}
+}
+
+// Set but too short is a deployment mistake, not a weaker setting: the key
+// grants every site and every api key, so a short one must stop the boot
+// rather than guard the endpoint badly.
+func TestShortMCPKeyIsRejected(t *testing.T) {
+	t.Setenv("ZENITH_JWT_SECRET", validSecret)
+	t.Setenv("ZENITH_MCP_KEY", "hunter2")
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("accepted a short MCP key, want an error")
+	}
+	if !strings.Contains(err.Error(), "ZENITH_MCP_KEY") {
+		t.Errorf("error does not name the variable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "openssl") {
+		t.Errorf("error does not say how to generate one: %v", err)
+	}
+}
+
+func TestValidMCPKeyLoads(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+
+	t.Setenv("ZENITH_JWT_SECRET", validSecret)
+	t.Setenv("ZENITH_MCP_KEY", key)
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.MCPKey != key {
+		t.Errorf("MCPKey = %q, want the configured key", cfg.MCPKey)
+	}
+}

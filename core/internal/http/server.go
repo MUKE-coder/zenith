@@ -39,6 +39,9 @@ type Server struct {
 	// where the report endpoints answer 503 rather than panicking.
 	reporter *scheduler.Reporter
 
+	// mcpKey authenticates the MCP endpoint. Empty means it is not served.
+	mcpKey string
+
 	dashboardDir string
 }
 
@@ -53,6 +56,12 @@ type Deps struct {
 
 	// Reporter sends monthly reports. Optional.
 	Reporter *scheduler.Reporter
+
+	// MCPKey authenticates the MCP endpoint, which lets an AI agent manage
+	// sites and read analytics. Empty means the endpoint is not mounted:
+	// its tools return every client's secret api key, so a deployment that
+	// configured no key must serve nothing rather than serve that.
+	MCPKey string
 
 	// DashboardDir holds the built SPA. Empty means the console is not served
 	// -- the API still works, which is all a headless deployment needs.
@@ -72,6 +81,7 @@ func New(d Deps) *Server {
 		geo:          d.Geo,
 		log:          d.Log,
 		reporter:     d.Reporter,
+		mcpKey:       d.MCPKey,
 		dashboardDir: d.DashboardDir,
 	}
 }
@@ -175,6 +185,12 @@ func (s *Server) Routes() http.Handler {
 		r.Get("/events", s.handleEvents)
 		r.Get("/realtime", s.handleRealtime)
 	})
+
+	// The MCP endpoint, for an AI agent acting for the developer. Mounted
+	// only when a key is configured -- see Deps.MCPKey.
+	if s.mcpKey != "" {
+		r.Route(MCPPath, s.mountMCP)
+	}
 
 	// The built SPA: the console at /dashboard, and the same bundle the
 	// domain-native proxy points an owner's browser at.

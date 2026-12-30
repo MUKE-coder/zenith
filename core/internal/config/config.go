@@ -17,6 +17,13 @@ import (
 // secret is a guessable one: forging a token means forging any identity.
 const MinJWTSecretLength = 32
 
+// MinMCPKeyLength is the shortest MCP key Zenith will accept.
+//
+// The same floor as the signing secret, for a blunter reason: the tools behind
+// this key list every site and hand out their secret api keys. It is worth as
+// much as the console password, so it must be as hard to guess.
+const MinMCPKeyLength = 32
+
 // Config is the resolved runtime configuration for the core service.
 type Config struct {
 	// Port is the HTTP listen port.
@@ -62,6 +69,15 @@ type Config struct {
 	// EphemeralSecret reports that JWTSecret was generated for this process
 	// rather than configured, so every restart invalidates all sessions.
 	EphemeralSecret bool
+
+	// MCPKey authenticates the MCP endpoint, which lets an AI agent manage
+	// sites and read analytics.
+	//
+	// Empty means the endpoint is not served at all. There is deliberately no
+	// unauthenticated mode: its tools return every client's secret api key, so
+	// a deployment that forgot to set this must expose nothing rather than
+	// expose everything.
+	MCPKey string
 }
 
 // Load reads configuration for the core server, applying defaults.
@@ -111,6 +127,11 @@ func loadBase() (Config, error) {
 		return Config{}, fmt.Errorf("config: ZENITH_TOKEN_TTL must be positive, got %s", ttl)
 	}
 
+	mcpKey, err := loadMCPKey()
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Port:           port,
 		DataDir:        dataDir,
@@ -123,7 +144,30 @@ func loadBase() (Config, error) {
 		GeoIPDBPath:    os.Getenv("ZENITH_GEOIP_DB"),
 		DashboardDir:   env("ZENITH_DASHBOARD_DIR", "./dashboard"),
 		ResendEndpoint: os.Getenv("ZENITH_RESEND_ENDPOINT"),
+		MCPKey:         mcpKey,
 	}, nil
+}
+
+// loadMCPKey resolves the key that guards the MCP endpoint.
+//
+// Unset is a valid answer and means the endpoint is off. Set but too short is
+// not: a deployment that put a key there meant to turn the endpoint on, and
+// silently serving it behind a four-character password would be worse than
+// refusing to boot.
+func loadMCPKey() (string, error) {
+	key := os.Getenv("ZENITH_MCP_KEY")
+	if key == "" {
+		return "", nil
+	}
+
+	if len(key) < MinMCPKeyLength {
+		return "", fmt.Errorf(
+			"config: ZENITH_MCP_KEY is %d characters; it must be at least %d. "+
+				"Generate one with `openssl rand -hex 32`, or unset it to turn "+
+				"the MCP endpoint off",
+			len(key), MinMCPKeyLength)
+	}
+	return key, nil
 }
 
 // loadJWTSecret resolves the signing secret.
